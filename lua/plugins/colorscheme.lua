@@ -1,4 +1,3 @@
-
 return {
   {
     "sainnhe/sonokai",
@@ -25,4 +24,3 @@ return {
     end,
   },
 }
-

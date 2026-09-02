@@ -26,7 +26,7 @@ return {
         "shellcheck",
         "shfmt",
         "tailwindcss-language-server",
-        "typescript-language-server",
+        "vtsls",
         "css-lsp",
 
         -- PHP / Laravel
@@ -41,9 +41,7 @@ return {
         "ruff",
 
         -- Go
-        "gopls",
-        "goimports",
-        "gofumpt",
+        -- gopls/goimports/gofumpt vem do extra lazyvim.plugins.extras.lang.go
         "golangci-lint",
 
         -- --> C++ / CMake (ADICIONADO)
@@ -51,6 +49,18 @@ return {
         "clang-format", -- O formatador padrão da indústria
         "cmakelang", -- Para formatar/lintar arquivos CMakeLists.txt
       })
+
+      -- Dedupe: extras do LazyVim (go/typescript/tailwind/json) ja registram varios
+      -- destes pacotes; nomes repetidos fazem o mason falhar com
+      -- "Package is already installing".
+      local seen, unique = {}, {}
+      for _, pkg in ipairs(opts.ensure_installed) do
+        if not seen[pkg] then
+          seen[pkg] = true
+          table.insert(unique, pkg)
+        end
+      end
+      opts.ensure_installed = unique
     end,
   },
 
@@ -71,6 +81,94 @@ return {
         end,
         desc = "LSP: Disable hover capability from Ruff",
       })
+
+      -- =====================================================================
+      -- :TsCheck  -> por que o TS nao acha "@components/Foo"?
+      -- Mostra qual raiz o vtsls escolheu, qual tsconfig vale para o arquivo
+      -- atual e se esse tsconfig realmente define baseUrl/paths.
+      -- =====================================================================
+      local function read_jsonc(path)
+        local ok, lines = pcall(vim.fn.readfile, path)
+        if not ok then
+          return nil
+        end
+        -- tsconfig e JSONC: descarta linhas de comentario e virgulas sobrando
+        local kept = {}
+        for _, line in ipairs(lines) do
+          if not line:match("^%s*//") then
+            table.insert(kept, line)
+          end
+        end
+        local text = table.concat(kept, "\n")
+        text = text:gsub("/%*.-%*/", "") -- comentarios de bloco
+        text = text:gsub(",(%s*[}%]])", "%1") -- trailing commas
+        local decoded_ok, decoded = pcall(vim.json.decode, text)
+        return decoded_ok and decoded or nil
+      end
+
+      vim.api.nvim_create_user_command("TsCheck", function()
+        local buf = vim.api.nvim_get_current_buf()
+        local file = vim.api.nvim_buf_get_name(buf)
+        local out = {}
+        local function add(line)
+          table.insert(out, line)
+        end
+
+        add("# TsCheck")
+        add("arquivo : " .. (file ~= "" and file or "<sem nome>"))
+        add("cwd     : " .. vim.fn.getcwd())
+
+        local clients = vim.lsp.get_clients({ bufnr = buf })
+        if #clients == 0 then
+          add("clients : NENHUM LSP anexado a este buffer")
+        end
+        for _, c in ipairs(clients) do
+          add(("client  : %s  root=%s"):format(c.name, c.root_dir or "<nil>"))
+        end
+
+        -- tsconfig mais proximo, subindo a arvore
+        local found = vim.fs.find({ "tsconfig.json", "jsconfig.json" }, {
+          path = file ~= "" and file or vim.fn.getcwd(),
+          upward = true,
+          limit = math.huge,
+        })
+
+        if #found == 0 then
+          add("tsconfig: NAO ENCONTRADO acima deste arquivo -> o TS entra em modo")
+          add("          single-file e nenhum alias funciona.")
+        end
+
+        for _, cfg in ipairs(found) do
+          local data = read_jsonc(cfg)
+          if not data then
+            add(("tsconfig: %s  (nao consegui parsear)"):format(cfg))
+          else
+            local co = data.compilerOptions or {}
+            local paths = co.paths
+            local keys = {}
+            for k in pairs(paths or {}) do
+              table.insert(keys, k)
+            end
+            table.sort(keys)
+            add(("tsconfig: %s"):format(cfg))
+            add(("          extends  = %s"):format(data.extends or "<nenhum>"))
+            add(("          baseUrl  = %s"):format(co.baseUrl or "<nenhum>"))
+            if #keys > 0 then
+              add(("          paths    = %s"):format(table.concat(keys, ", ")))
+            else
+              add("          paths    = <nenhum>  <-- causa provavel do erro")
+            end
+          end
+        end
+
+        local root = clients[1] and clients[1].root_dir
+        if root then
+          local tsdk = root .. "/node_modules/typescript/lib"
+          add(("tsdk    : %s"):format(vim.fn.isdirectory(tsdk) == 1 and tsdk or "usando o TS embutido no vtsls"))
+        end
+
+        vim.notify(table.concat(out, "\n"), vim.log.levels.INFO, { title = "TsCheck" })
+      end, { desc = "Diagnostica resolucao de modulos/alias do TypeScript" })
     end,
     opts = {
       inlay_hints = { enabled = true },
@@ -96,7 +194,7 @@ return {
               "build.ninja"
             )(fname) or require("lspconfig.util").root_pattern("compile_commands.json", "compile_flags.txt")(
               fname
-            ) or require("lspconfig.util").find_git_ancestor(fname)
+            ) or vim.fs.dirname(vim.fs.find(".git", { path = fname, upward = true })[1])
           end,
           capabilities = {
             offsetEncoding = { "utf-16" }, -- Corrige erro comum de encoding no Neovim
@@ -126,37 +224,48 @@ return {
             return require("lspconfig.util").root_pattern(".git")(...)
           end,
         },
-        -- Typescript setup (mantido)
-        tsserver = {
-          root_dir = function(...)
-            return require("lspconfig.util").root_pattern(".git")(...)
-          end,
-          single_file_support = false,
+        -- Typescript setup (vtsls: server usado pelo LazyVim; "tsserver" nao existe mais)
+        vtsls = {
           settings = {
+            vtsls = {
+              -- Usa o typescript do node_modules do projeto (respeita o tsconfig
+              -- e os plugins de TS do projeto) em vez do TS embutido no vtsls.
+              autoUseWorkspaceTsdk = true,
+            },
             typescript = {
+              -- Sem isso o tsserver estoura memoria em monorepo grande e passa a
+              -- devolver "Cannot find module" em imports que existem.
+              tsserver = { maxTsServerMemory = 8192 },
+              preferences = {
+                -- Auto-import escreve "@components/Foo" em vez de "../../components/Foo"
+                importModuleSpecifier = "non-relative",
+                includePackageJsonAutoImports = "auto",
+              },
               inlayHints = {
-                includeInlayParameterNameHints = "literal",
-                includeInlayParameterNameHintsWhenArgumentMatchesName = false,
-                includeInlayFunctionParameterTypeHints = true,
-                includeInlayVariableTypeHints = false,
-                includeInlayPropertyDeclarationTypeHints = true,
-                includeInlayFunctionLikeReturnTypeHints = true,
-                includeInlayEnumMemberValueHints = true,
+                parameterNames = { enabled = "literal" },
+                parameterTypes = { enabled = true },
+                variableTypes = { enabled = false },
+                propertyDeclarationTypes = { enabled = true },
+                functionLikeReturnTypes = { enabled = true },
+                enumMemberValues = { enabled = true },
               },
             },
             javascript = {
+              preferences = {
+                importModuleSpecifier = "non-relative",
+              },
               inlayHints = {
-                includeInlayParameterNameHints = "all",
-                includeInlayParameterNameHintsWhenArgumentMatchesName = false,
-                includeInlayFunctionParameterTypeHints = true,
-                includeInlayVariableTypeHints = true,
-                includeInlayPropertyDeclarationTypeHints = true,
-                includeInlayFunctionLikeReturnTypeHints = true,
-                includeInlayEnumMemberValueHints = true,
+                parameterNames = { enabled = "all" },
+                parameterTypes = { enabled = true },
+                variableTypes = { enabled = true },
+                propertyDeclarationTypes = { enabled = true },
+                functionLikeReturnTypes = { enabled = true },
+                enumMemberValues = { enabled = true },
               },
             },
           },
         },
+
         -- Lua setup (mantido)
         lua_ls = {
           single_file_support = true,
@@ -265,17 +374,6 @@ return {
 
       -- Usa cmake_format (do pacote cmakelang) para CMakeLists.txt
       opts.formatters_by_ft.cmake = { "cmake_format" }
-    end,
-  },
-
-  -- =====================
-  -- Completion
-  -- =====================
-  {
-    "nvim-cmp",
-    dependencies = { "hrsh7th/cmp-emoji" },
-    opts = function(_, opts)
-      table.insert(opts.sources, { name = "emoji" })
     end,
   },
 }

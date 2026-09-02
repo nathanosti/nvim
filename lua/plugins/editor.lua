@@ -1,4 +1,15 @@
 return {
+  -- Voce usa "s" como prefixo de janela (ss, sv, sh, sj, sk, sl, sf).
+  -- O flash.nvim mapeia "s" sozinho no modo normal, o que fazia o Neovim
+  -- esperar o timeoutlen e as vezes disparar o salto por engano.
+  -- Aqui o flash perde o "s" normal e mantem "S" + os modos visual/operador.
+  {
+    "folke/flash.nvim",
+    keys = {
+      { "s", mode = "n", false },
+    },
+  },
+
   -- Highlight colors
   {
     "nvim-mini/mini.hipatterns",
